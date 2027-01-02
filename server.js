@@ -13,7 +13,7 @@ const staticFiles = new Map([
   ['/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'text/javascript']],
   ['/style.css', ['style.css', 'text/css']],
-  ['/dsh-personal-memory.tgz', ['dsh-personal-memory-0.2.0.tgz', 'application/gzip']],
+  ['/dsh-personal-memory.tgz', ['dsh-personal-memory-0.3.3.tgz', 'application/gzip']],
 ]);
 const localAddresses = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];
 const mobilePackage = new URL('./dist/personal-memory-arm64.tar.gz', import.meta.url);
@@ -72,7 +72,7 @@ export function app(dir) {
     const loggedIn = sessions.get(sid) > Date.now();
     const configured = !!store.get('password');
     if (route === 'GET /api/status') return { configured, local, loggedIn };
-    if (route === 'GET /api/health') return { ok: true, version: '0.2.0' };
+    if (route === 'GET /api/health') return { ok: true, version: '0.3.3' };
     if (req.headers.origin) check(req.headers.origin === 'http://' + req.headers.host, '跨站请求被拒绝', 403);
     if (route === 'POST /api/device') {
       check(configured && /^[a-f0-9]{64}$/.test(auth), '设备凭据无效', 401);
@@ -85,15 +85,17 @@ export function app(dir) {
       return { paired: true };
     }
     if (auth && sid === store.get('dshDevice')) {
-      check(['POST /api/sessions', 'POST /api/ingest'].includes(route), '仅允许接入对话', 403);
+      check(['POST /api/sessions', 'POST /api/titles', 'POST /api/ingest', 'POST /api/report', 'POST /api/assistant'].includes(route), '仅允许接入对话', 403);
       const body = await json(req, 80000);
       check(sid === store.get('dshDevice'), '请重新配对', 401);
       connection = new Date().toISOString();
+      if (path === '/api/titles') return auto.titles(body);
       if (path === '/api/sessions') {
         return auto.register(store.get('dshHome'), { ...body, client: 'DSH-Go' }, true);
       }
-      const { context, task, skipped } = auto.submit(body, 'DSH-Go');
-      return { context, task, skipped };
+      if (path === '/api/report' || path === '/api/assistant') return auto.feedback(body, path === '/api/assistant');
+      const { context, task, skipped, trace } = auto.submit(body, 'DSH-Go');
+      return { context, task, skipped, trace };
     }
     if (['POST /api/setup', 'POST /api/login'].includes(route)) {
       const body = await json(req, 4096);
@@ -146,6 +148,44 @@ export function app(dir) {
     const id = req.headers['x-workspace'] ?? 'default';
     const space = store.spaces().find((s) => s.id === id);
     check(space, '工作区不存在', 404);
+    if (route === 'GET /api/logs' || route === 'GET /api/logs/export') {
+      return store.logs.list(id, q, path.endsWith('/export'));
+    }
+    if (route === 'DELETE /api/logs') {
+      store.logs.clear(id);
+      return { cleared: true };
+    }
+    if (route === 'PUT /api/logs/debug') {
+      check(typeof b.enabled === 'boolean' && (!b.enabled || !space.incognito), '请检查调试设置与无痕模式');
+      return store.logs.debug(id, b.enabled);
+    }
+    const log = path.match(/^\/api\/logs\/(\d+)(\/undo)?$/);
+    if (log) {
+      const event = store.logs.get(id, Number(log[1]));
+      if (req.method === 'GET' && !log[2]) {
+        const detail = event.detail;
+        if (detail?.selected) {
+          const memories = new Map(store.list(id).map(m => [m.id, m.content]));
+          for (const m of [...detail.selected, ...detail.excluded]) m.content = memories.get(m.id);
+        }
+        if (event.kind === '注入' && event.status !== '已注入') event.debug = null;
+        const session = event.session && store.sessionById(event.session);
+        if (session?.space === id) {
+          const { client, conversationId, title, label } = session;
+          event.conversation = { client, conversationId, title, label };
+        }
+        return event;
+      }
+      if (req.method === 'POST' && log[2]) {
+        check(!space.incognito && event.kind === '变更' && event.detail?.before, '此操作不可撤销', 409);
+        const { before, after } = event.detail;
+        return store.transaction(() => {
+          const current = store.list(id).find(m => m.id === after.id);
+          check(current && current.updatedAt === after.updatedAt, '记忆已变化或已删除', 409);
+          return store.put(id, before, current, false, false, null, true);
+        });
+      }
+    }
     if (route === 'GET /api/tasks/status') return deviceStatus(id);
     if (route === 'PUT /api/device') {
       const device = b.revoke ? '' : [...waiting.keys()].find(key => key.slice(0, 10) === b.code);
@@ -193,7 +233,7 @@ export function app(dir) {
         (m) =>
           (!q.get('category') || m.category === q.get('category')) &&
           (!q.get('nature') || m.nature === q.get('nature')) &&
-          (!term || normalize([m.content, m.category, ...m.tags].join(' ')).includes(term)),
+          (!term || normalize([m.content, m.category, m.scope, m.scene, m.condition, ...m.tags].join(' ')).includes(term)),
       );
       const page = limit(q.get('page'), 1, 1000000);
       const size = limit(q.get('size'), 30, 100);

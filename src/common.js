@@ -1,6 +1,6 @@
 import { createHash, randomBytes, scryptSync, createCipheriv, createDecipheriv } from 'node:crypto';
 
-export const categories = ['个人画像', '兴趣爱好', '生活习惯', '知识技能', '项目', '灵感', '经验', '其他'];
+export const categories = ['个人画像', '交互偏好', '兴趣爱好', '生活习惯', '知识技能', '项目', '灵感', '经验', '其他'];
 export const now = () => new Date().toISOString();
 export const hash = (value) => createHash('sha256').update(value).digest('hex');
 export const normalize = (s) =>
@@ -52,7 +52,13 @@ export function memory(input) {
   const basis = safe(str(input.basis ?? '', 180, '依据', nature === '推测'));
   const tags = input.tags ?? [];
   check(Array.isArray(tags) && tags.length <= 10, '最多填写 10 个标签');
-  return { content, category, nature, basis, tags: [...new Set(tags.map((t) => safe(str(t, 24, '标签'))))] };
+  const scope = input.scope ?? '';
+  check(['', '全局偏好', '场景偏好', '项目偏好', '条件偏好'].includes(scope), '适用范围无效');
+  const scene = safe(str(input.scene ?? '', 60, '场景或项目', ['场景偏好','项目偏好'].includes(scope)));
+  const condition = safe(str(input.condition ?? '', 100, '条件', scope === '条件偏好'));
+  const validated = [...new Set(tags.map((t) => safe(str(t, 24, '标签'))))];
+  if (scope === '全局偏好') return { content, category, nature, basis, scope, scene: '', condition: '', tags: validated };
+  return { content, category, nature, basis, scope: scope || (condition ? '条件偏好' : scene ? '场景偏好' : ''), scene, condition, tags: validated };
 }
 export function derive(password, salt) {
   return scryptSync(password, salt, 32, { N: 32768, maxmem: 64 * 1024 ** 2 });
@@ -68,4 +74,7 @@ export function open(box, key) {
   const cipher = createDecipheriv('aes-256-gcm', key, buf.subarray(0, 12));
   cipher.setAuthTag(buf.subarray(12, 28));
   return Buffer.concat([cipher.update(buf.subarray(28)), cipher.final()]).toString('utf8');
+}
+export function scopeKey(item) {
+  return [item.scope, normalize(item.scene || ''), normalize(item.condition || '')].join('|');
 }

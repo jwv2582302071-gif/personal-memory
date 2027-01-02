@@ -1,6 +1,6 @@
 # Android 手机 Ubuntu ARM64
 
-下载 [personal-memory-arm64.tar.gz](https://github.com/jwv2582302071-gif/personal-memory/releases/download/v0.2.0/personal-memory-arm64.tar.gz)。使用 DSH Go 时另下载 [插件](https://github.com/jwv2582302071-gif/personal-memory/releases/download/v0.2.0/dsh-personal-memory-0.2.0.tgz)。前者为独立服务，含官方 Linux ARM64 Node.js 24.24.0 可执行文件和许可证，后者由 DSH Go 导入。程序包只含公开文件。Ubuntu 使用 glibc，在 Ubuntu 私有家目录中解压运行。可以通过 DSH Go 的文件管理功能把服务包导入 Ubuntu 的 `$HOME`，以下命令假设家目录下尚无同名项目。
+使用 v0.3.3 配套的 `personal-memory-arm64.tar.gz` 和管理页「记忆设置」提供的插件。前者为独立服务，含官方 Linux ARM64 Node.js 24.24.0 可执行文件和许可证，后者由 DSH Go 导入。程序包只含公开文件。Ubuntu 使用 glibc，在 Ubuntu 私有家目录中解压运行。可以通过 DSH Go 的文件管理功能把服务包导入 Ubuntu 的 `$HOME`，以下命令假设家目录下尚无同名项目。
 
 ```sh
 cd "$HOME"

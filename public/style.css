@@ -746,3 +746,54 @@ dialog .actions {
     font-size: 14px;
   }
 }
+.metrics, .logFilters, .timings {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+.metrics div {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px;
+}
+.metrics b { display: block; font-size: clamp(16px, 1.6vw, 22px); color: var(--green); }
+.logFilters { grid-template-columns: 1fr 1fr 2fr auto; }
+.event {
+  display: grid;
+  grid-template-columns: auto minmax(0,1fr) auto auto;
+  text-align: left;
+  width: 100%;
+  padding: 13px 4px;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.event span:nth-child(3) { text-align: right; }
+.event small, .logMemory small { display: block; font-weight: 400; }
+.event .eventStatus small {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 3px;
+  font-size: 13px;
+}
+.logFilters select { text-overflow: ellipsis; }
+.eventStatus, .logMemory { overflow-wrap: anywhere; white-space: normal; }
+.logMemory { border-left: 3px solid var(--mint); padding-left: 12px; margin: 10px 0; }
+.timings { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px 22px; }
+.timings b { font-size: 14px; }
+summary { cursor: pointer; color: var(--green); }
+@media (max-width: 980px) {
+  .metrics { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .logFilters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 620px) {
+  .metrics div { padding: 10px; }
+  .event { font-size: 14px; gap: 6px; grid-template-columns: auto minmax(0,1fr) auto; }
+  .event small { font-size: 11px; }
+  .event svg { display: none; }
+  .timings { grid-template-columns: minmax(0,1fr); }
+}

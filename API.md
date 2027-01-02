@@ -66,7 +66,7 @@ try {
 
 `text` 为最多 16000 字符的字符串。`messages` 是包含 `role` 与 `content` 字符串的数组，优先使用其中的 `user` 内容。两种方式选一种。提取返回 `created` 与 `updated` 记录数组、`ignored` 数量，以及可选的 `skipped` 原因。模型超时 90 秒。相同对话写入后再次提交会跳过。
 
-回忆问题最多 1000 字符，`limit` 默认 5，范围 1 至 30，`maxChars` 默认 1000，范围 1 至 12000。限制作用于 `context` 的 UTF-16 长度。`items` 仍返回命中条目的完整字段及 `score, matched`。分数为相对排序值。对话、提取和回忆均可传 `incognito: true` 跳过本次操作。
+回忆问题最多 1000 字符，`limit` 默认 12，范围 1 至 30，`maxChars` 默认 1200，范围 1 至 12000。问题类型会进一步收紧上限，寒暄与简单计算可直接跳过。限制作用于 `context` 的 UTF-16 长度。`items` 仍返回命中条目的完整字段及 `score, matched`。分数为相对排序值。对话、提取和回忆均可传 `incognito: true` 跳过本次操作。
 
 ## 自动记忆和会话 API
 
@@ -77,10 +77,11 @@ try {
 | GET /api/health | 公开，返回 `ok, version` |
 | GET /api/settings | 获取当前工作区的自动记忆配置 |
 | PUT /api/settings | 部分更新下表配置，返回保存结果 |
-| GET /api/sessions | 按活动时间返回 `sessions` 数组 |
+| GET /api/sessions | 按活动时间返回 `sessions` 数组，`label` 为手动备注，`title` 为同步的对话标题 |
+| POST /api/titles | 仅限已配对的 DSH Go 设备。传 `ids` 数组核对可同步的会话，或传 `updates: [{conversationId, title, seq}]` 写入标题。每次合计最多 64 项，seq 为标题事件序号 |
 | POST /api/sessions | 每轮先传 `client, conversationId`，分支传 `fork: true`。返回 `id, space, revision, read, write` |
 | GET /api/sessions/:id | 读取会话元数据 |
-| PUT /api/sessions/:id | 可传 `label`（最多 60 字符）、`space`（目标工作区 ID）、`mode` |
+| PUT /api/sessions/:id | 可传 `label`（最多 60 字符）、`space`（目标工作区 ID）、`mode`、`experiment`（normal、search、slim、off） |
 | DELETE /api/sessions/:id | 清除会话设置和待处理任务，保留记忆和已处理消息指纹 |
 | POST /api/ingest | 传 `sessionId, revision, messageId, content`，可传 `role: "user"`。返回即时回忆和异步入队结果 |
 | POST /api/recall | 带 `sessionId, revision, query` 时应用会话权限和工作区预算，仅做回忆 |
@@ -92,7 +93,8 @@ try {
 | --- | --- | --- |
 | autoRemember / autoRecall / includeInferred | true | 布尔值 |
 | defaultMode | normal | normal、read、write、private |
-| limit / maxChars | 5 / 1000 | 1–30 / 1–12000 |
+| limit / maxChars | 12 / 1200 | 1–30 / 1–12000 |
+| contextTurns / contextChars / contextMinutes | 5 / 3000 / 30 | 0–12 / 100–8000 / 1–120 |
 | minRelevance / recentTurns | 35 / 2 | 0–100 / 0–2 |
 | mergeSeconds / concurrency | 15 / 1 | 0–120 / 1–4 |
 | queueLimit / timeoutSeconds / retries | 30 / 90 / 2 | 1–100 / 1–300 / 0–5 |
@@ -110,7 +112,22 @@ if (access.read || access.write) {
 }
 ```
 
-`task` 可为“已排队”“重复消息”或“队列已满”。`skipped` 给出跳过原因。已配对的设备仅能登记 DSH Go 会话、提交用户发言和取当次回忆文本。管理凭据可额外读取 `items`。`relevance` 是 0–100 的排序分，综合关键词、标签、时间和性质。`score` 是原始匹配分。
+`task` 可为“已排队”“重复消息”或“队列已满”。`skipped` 给出跳过原因。已配对的设备仅能登记 DSH Go 会话、同步标题、提交用户发言、取当次回忆文本并回报注入及助手片段。管理凭据可额外读取 `items`。`relevance` 是 0–100 的排序分，综合关键词、标签、时间和性质。`score` 是原始匹配分。
+
+### 运行日志与插件回报
+
+提取、回忆和入队响应可带同轮标识 `trace`。提取返回 `reasons` 原因计数，管理端回忆详情含场景和候选筛选原因。以下日志接口使用管理凭据与当前工作区。
+
+| 方法和路径 | 行为 |
+| --- | --- |
+| GET /api/logs | 返回 events、今日工作区 stats、debugUntil。按 id 降序每页 60 条，传 before=上页最小 id 继续。可选 session、trace、kind（回忆、注入、提取、排队、变更、异常）、from、to（毫秒时间戳，左闭右开） |
+| GET /api/logs/:id | 单条事件含 detail、debug。变更可含 before、after，回忆关联的记忆正文按查询时版本展示 |
+| POST /api/logs/:id/undo | 提交空对象，恢复仍为最新版本的修改前快照并锁定。删除无法撤销 |
+| GET /api/logs/export | 沿用列表筛选条件，导出匿名统计事件 |
+| PUT /api/logs/debug | 传 enabled 布尔值，开启 24 小时，关闭即清除调试内容 |
+| DELETE /api/logs | 清除当前工作区所有事件及变更快照 |
+
+DSH Go 设备以配对凭据调用 `POST /api/report` 和 `POST /api/assistant`，两者都传 sessionId、revision、trace。前者传 status（已注入、无匹配、超时、已禁用、失败、已取消、仅检索），可传 registerMs、ingestMs、waitMs、firstMs、streamMs、totalMs、finished、streamFailed。后者传 text，仅在可写且启用提取上下文时缓存助手文本。
 
 ### 手动写入示例
 
@@ -125,6 +142,8 @@ if (access.read || access.write) {
 ```
 
 `content` 必填，最多 600 字符。`category` 默认为“其他”，可选值由 `GET /api/spaces` 返回。`nature` 默认为“事实”，选“推测”时必须填写 180 字以内的 `basis`。最多 10 个标签，每个 24 字符。服务端生成 `id, source, locked, createdAt, updatedAt`，时间为 UTC ISO 8601。
+
+交互偏好可传 `scope`（全局偏好、场景偏好、项目偏好、条件偏好）。场景和项目需 `scene`（最多 60 字符），条件需 `condition`（最多 100 字符）。普通记忆可省略。事实也可填写依据。
 
 ### 错误
 

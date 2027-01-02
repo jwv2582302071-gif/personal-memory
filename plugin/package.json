@@ -1,6 +1,6 @@
 {
   "name": "dsh-personal-memory",
-  "version": "0.2.0",
+  "version": "0.3.3",
   "license": "MIT",
   "description": "忆屿 · 自动记忆和回忆，使用独立 personal-memory 网站管理。",
   "private": true,

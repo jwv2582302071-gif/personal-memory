@@ -1,6 +1,6 @@
 # 安装到 Windows 或 Linux
 
-下载 [v0.2.0 通用包](https://github.com/jwv2582302071-gif/personal-memory/releases/download/v0.2.0/personal-memory-0.2.0.zip) 并解压，或克隆本仓库。安装 [Node.js 24 LTS](https://nodejs.org/)。推荐 24.11 或更高的 24.x 版本，使用内置 SQLite 和完整 ICU。打开终端运行 `node -v` 核对版本。
+解压 `personal-memory-0.3.3.zip`，或克隆本仓库。安装 [Node.js 24 LTS](https://nodejs.org/)。推荐 24.11 或更高的 24.x 版本，使用内置 SQLite 和完整 ICU。打开终端运行 `node -v` 核对版本。
 
 ## Windows
 

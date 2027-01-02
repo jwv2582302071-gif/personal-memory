@@ -2,7 +2,7 @@
 
 忆屿是一套可以跑在电脑或 Android 手机上的个人 AI 长期记忆服务。把不同客户端接到同一个工作区，换个对话也能用上之前说过的习惯、偏好和项目进展。
 
-[下载 v0.2.0](https://github.com/jwv2582302071-gif/personal-memory/releases/tag/v0.2.0) · [安装指南](docs/INSTALL.md) · [接入 DSH Go](docs/DSH-GO.md) · [HTTP API](API.md) · [更新记录](CHANGELOG.md)
+[下载 v0.3.3](https://github.com/jwv2582302071-gif/personal-memory/releases/tag/v0.3.3) · [安装指南](docs/INSTALL.md) · [接入 DSH Go](docs/DSH-GO.md) · [HTTP API](API.md) · [更新记录](CHANGELOG.md)
 
 ![记忆库按分类展示虚构的摄影、骑行和绘画记忆](docs/images/library.png)
 
@@ -18,10 +18,10 @@
 
 | 使用场景 | 下载与启动 |
 | --- | --- |
-| Windows | 安装 [Node.js 24 LTS](https://nodejs.org/)，解压 [通用包](https://github.com/jwv2582302071-gif/personal-memory/releases/download/v0.2.0/personal-memory-0.2.0.zip)，双击 `start.cmd` |
+| Windows | 安装 [Node.js 24 LTS](https://nodejs.org/)，解压 `personal-memory-0.3.3.zip` 或进入源码目录，双击 `start.cmd` |
 | Linux | 安装 Node.js 24 LTS，解压通用包，进入项目目录运行 `sh start.sh` |
-| Android 上的 Ubuntu ARM64 | [手机包](https://github.com/jwv2582302071-gif/personal-memory/releases/download/v0.2.0/personal-memory-arm64.tar.gz) 自带 Node.js，在 Ubuntu 家目录解压后进入 `personal-memory`，运行 `sh pm.sh start`。详见[手机部署](docs/ANDROID.md) |
-| DSH Go | 启动上面的服务，再从本地导入 [插件](https://github.com/jwv2582302071-gif/personal-memory/releases/download/v0.2.0/dsh-personal-memory-0.2.0.tgz)，到管理页配对。详见[接入指南](docs/DSH-GO.md) |
+| Android 上的 Ubuntu ARM64 | 配套的 `personal-memory-arm64.tar.gz` 自带 Node.js，在 Ubuntu 家目录解压后进入 `personal-memory`，运行 `sh pm.sh start`。详见[手机部署](docs/ANDROID.md) |
+| DSH Go | 启动上面的服务，再从「记忆设置」下载并在 DSH Go 导入插件，到管理页配对。详见[接入指南](docs/DSH-GO.md) |
 
 在运行服务的设备上打开 [http://127.0.0.1:3786/](http://127.0.0.1:3786/)，创建管理密码。也可以直接从源码运行 `node server.js`，服务使用 Node.js 内置 SQLite，无需安装 npm 依赖。
 
@@ -30,9 +30,17 @@
 3. 打开「对话提取」，粘贴一段对话并点击「提取并保存」。到「记忆库」检查事实、推测及其依据。手动修改的内容会锁定，自动更新优先保留你的修正。
 4. 通过 DSH Go 插件或 [API 调用示例](API.md) 接入其他会话。不同设备应访问同一个服务地址并选择同一工作区。[电脑访问手机及 VPN 共存](docs/TAILSCALE.md)
 
+## 场景偏好与运行日志 · v0.3.3
+
+DSH Go 的对话标题会同步到运行日志、筛选和会话管理。改名后历史日志一并更新，手动备注优先显示。
+
+在「对话提取」中试试“写作时我不喜欢自主纠错。编程时我允许自主纠错。”随后分别在「回忆」中输入“帮我润色文章”和“帮我调试代码”，核对适用场景和命中依据。原有范围不明的纠错偏好会保留在库中，编辑时可指定场景、项目、条件或全局。
+
+「运行日志」按会话和时间记录回忆、注入、排队、提取和变更。点开某一轮，查看命中与排除原因、插件等待、模型首字和入库情况。修改记录有前后对比，仍为最新版本时可以撤销。网页回忆测试只产生检索记录，注入回报需要新版插件。
+
 ## 数据和隐私
 
-- 记忆和设置默认保存在本机 `data/`。忆屿保存提取结果、去重指纹和必要的会话信息，完整对话仅参与处理。提取时，配置的模型会收到筛选后的用户文本和相关记忆。插件回忆到的内容会进入当轮聊天请求。
+- 记忆和设置默认保存在本机 `data/`。忆屿保存提取结果、去重指纹和必要的会话信息，完整对话仅参与处理。提取时，配置的模型会收到筛选后的用户文本、有限的近期对话片段（含助手文本）和相关记忆。插件注入的内容进入当轮聊天请求。日志保留 30 天，详情含记忆变更快照保留 7 天。调试默认关闭。
 - 工作区按用途隔离，可暂停提取或开启无痕。DSH Go 还支持为单个会话设置只读、只写和无痕。模型可能误判假设和引用，请在提交前移除凭据。
 - 默认在所有 IPv4 网卡监听，局域网使用 HTTP。只在本机使用时将 `PM_HOST` 设为 `127.0.0.1`。跨网访问可使用私有网络。
 - 备份工作区时，在「工作区」导出加密文件。完整迁移还需要数据库和模型解密密钥。请将私有备份与源码分开保管。[提取规则、备份与恢复](docs/DATA.md)

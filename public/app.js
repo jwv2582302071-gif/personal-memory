@@ -9,6 +9,7 @@ const esc = (s) =>
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;');
 const paths = {
+  logs: 'M4 3h16v18H4zM8 8h8M8 12h8M8 16h4',
   library: 'M3 4v16M8 4v16M12 5l5-1 4 15-5 1z',
   settings: 'M12 3 3 7v5q1 6 9 10 8-4 9-10V7zM8 12l3 3 5-6',
   sessions: 'M4 4h16v13H9l-5 4zM8 9h8M8 13h5',
@@ -35,6 +36,7 @@ const pages = {
   library: '记忆库',
   spark: '对话提取',
   recall: '回忆',
+  logs: '运行日志',
   settings: '记忆设置',
   sessions: '会话管理',
   config: '模型设置',
@@ -180,6 +182,7 @@ function resetFilters() {
   page = 1;
 }
 async function render() {
+  clearInterval(logTimer);
   const seq = ++renderSequence;
   const data = await request('spaces');
   if (seq !== renderSequence) return;
@@ -218,14 +221,22 @@ async function render() {
     if (seq !== renderSequence) return;
     config = settings;
   }
-  await { library, spark, recall, settings: automationPage, sessions: sessionPage, config: settingsPage, space: spacePage }[view]();
+  await { library, spark, recall, logs: logsPage, settings: automationPage, sessions: sessionPage, config: settingsPage, space: spacePage }[view]();
 }
-const fail = (error) => notify(error.message, true);
+function fail(error) {
+  const box = modal.querySelector('p.error');
+  if (!modal.open || !box) return notify(error.message, true);
+  box.textContent = error.message;
+  box.hidden = false;
+  box.scrollIntoView({ block: 'nearest' });
+}
 function card(m, showScore = false) {
   return `<article class="card"><div class="between"><div class="row"><span class="badge">${esc(m.category)}</span>
     <span class="tag ${m.nature === '推测' ? 'guess' : ''}">${esc(m.nature)}</span>${m.locked ? '<small title="手动记忆优先">' + icon('lock', 15) + '</small>' : ''}</div>
     ${showScore ? `<small>相关度 ${m.relevance}%</small>` : `<small>${esc(m.source)}</small>`}</div>
-    <div class="content">${esc(m.content)}</div>${m.basis ? `<p class="small">推测依据 · ${esc(m.basis)}</p>` : ''}
+    <div class="content">${esc(m.content)}</div>
+    ${scopeText(m) ? `<p class="small">${esc(scopeText(m))}</p>` : ''}
+    ${showScore ? `<small>${esc(m.reason)}</small>` : ''}${m.basis ? `<p class="small">判断依据 · ${esc(m.basis)}</p>` : ''}
     ${m.tags.length ? `<div class="tags">${m.tags.map((t) => `<button class="tag" data-tag="${esc(t)}"># ${esc(t)}</button>`).join('')}</div>` : ''}
     <footer class="between"><small>更新于 ${date(m.updatedAt)}</small><button class="plain" data-edit="${m.id}">${icon('edit', 15)}${current.incognito ? '详情' : '查看与编辑'}</button></footer></article>`;
 }
@@ -282,7 +293,7 @@ function spark() {
   $('#page').innerHTML = `<div class="stack"><form class="panel stack form-area" id="spark">
     <label>输入或粘贴对话<textarea required name="text" rows="9" maxlength="16000" placeholder="用户：我平时喜欢拍胶片，最常用的是 35mm 镜头。&#10;助手：你通常拍什么题材？&#10;用户：主要是街头摄影。"></textarea></label>
     <p class="small">每位发言人另起一行，使用“用户：”和“助手：”标注。未标注的独立输入按你的发言处理。</p>
-    <div class="hint">用户发言和当前工作区的相关记忆会发给已配置的模型。系统仅保存提取结果和去重指纹。</div>
+    <div class="hint">相关记忆和对话片段会发给提取模型。助手发言仅供理解语境。运行日志可查看处理结果。</div>
     <div class="between wrap"><button type="button" class="plain" data-page="config">${icon('config')}模型设置</button><button class="primary" ${current.incognito || current.paused ? 'disabled' : ''}>${icon('spark')}提取并保存</button></div>
     </form><div id="result"></div></div>`;
 }
@@ -295,9 +306,146 @@ async function recall() {
     <div class="two"><label>最多回忆（条）<input type="number" name="limit" min="1" max="30" value="${settings.limit}" required></label><label>上下文上限（字符）<input name="maxChars" type="number" min="1" max="12000" value="${settings.maxChars}" required></label></div>
     <div class="actions"><button class="primary" ${current.incognito ? 'disabled' : ''}>${icon('recall')}开始回忆</button></div></form><div id="result"></div></div>`;
 }
+const experiments = { normal:'正常注入', search:'仅检索，不注入', slim:'精简注入', off:'关闭记忆' };
 const modes = { normal: '正常', read: '只读 · 只回忆', write: '只写 · 只记忆', private: '无痕' };
 const modeOptions = selected => Object.entries(modes).map(([key, title]) =>
   `<option value="${key}" ${key === selected ? 'selected' : ''}>${title}</option>`).join('');
+const duration = ms => ms == null ? '—' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' 秒';
+const scopeText = m => [m.scope,m.scene,m.condition].filter(Boolean).join(' · ');
+const reasonsText = reasons => Object.entries(reasons || {}).map(([key,n]) => key + ' × ' + n).join('、');
+function sessionName(s) {
+  return s.label || s.title || '未命名会话 · ' + date(s.activeAt);
+}
+let logTimer;
+async function logsPage() {
+  $('#page').innerHTML = `<div class="stack">
+    <div class="between wrap"><h3>今日概览</h3><label class="check"><input type="checkbox" id="live" checked>每 5 秒刷新</label></div>
+    <div class="metrics" id="stats"></div>
+    <div class="stack panel"><div class="logFilters">
+      <select id="kind" aria-label="日志类型"><option value="">全部类型</option>${options(['回忆','注入','排队','提取','变更','异常'])}</select>
+      <select id="period" aria-label="日志时间"><option value="0">最近 30 天</option><option value="1">最近 1 小时</option><option value="24">最近 24 小时</option><option value="168">最近 7 天</option></select>
+      <select id="sessionFilter" aria-label="日志会话"><option value="">全部会话</option></select>
+      <button id="refreshLogs">刷新</button></div>
+      <div id="timeline"></div><button id="older" hidden>加载更早记录</button></div>
+    <div class="panel stack"><h3>日志与隐私</h3><p class="small">运行记录保留 30 天，详情与变更快照保留 7 天。调试会额外保存问题片段与注入文本，24 小时后自动关闭。关闭时清除调试内容。</p>
+      <div class="between wrap"><small id="debugState"></small><button id="debug"></button></div>
+      <div class="between wrap"><button id="exportLogs">按筛选导出匿名统计</button><button id="clearLogs" class="danger plain">清空日志</button></div></div></div>`;
+  const list = $('#timeline');
+  const live = $('#live');
+  const debug = $('#debug');
+  const older = $('#older');
+  const sessionFilter = $('#sessionFilter');
+  let sessionOptions;
+  let cursor, generation = 0;
+  const filters = () => new URLSearchParams({ kind: $('#kind').value, session: $('#sessionFilter').value,
+    from: Number($('#period').value) ? Date.now() - Number($('#period').value) * 3600000 : '' });
+  async function refresh(append = false) {
+    if (!list.isConnected) return;
+    const ticket = ++generation;
+    const q = filters();
+    if (append) { live.checked = false; q.set('before', cursor); }
+    const [{ events, stats, debugUntil }, { sessions }] = await Promise.all([request('logs?' + q), request('sessions')]);
+    if (!list.isConnected || ticket !== generation) return;
+    const byId = new Map(sessions.map(s => [s.id, s]));
+    const selected = q.get('session');
+    if (selected && !byId.has(selected)) {
+      sessionFilter.value = '';
+      return refresh();
+    }
+    const names = sessions.map(s => `<option value="${s.id}">${esc(sessionName(s))}</option>`).join('');
+    if (names !== sessionOptions) {
+      sessionOptions = names;
+      sessionFilter.innerHTML = '<option value="">全部会话</option>' + names;
+      sessionFilter.value = selected;
+    }
+    const rate = stats.attempts ? Math.round(100 * stats.success / stats.attempts) + '%' : '—';
+    $('#stats').innerHTML = Object.entries({ 处理轮次:stats.processed, 新增:stats.created, 更新:stats.updated,
+      平均回忆:duration(stats.average), 注入成功率:rate, 异常:stats.failures })
+      .map(([name,value]) => `<div><small>${name}</small><b>${value}</b></div>`).join('');
+    const enabled = debugUntil > Date.now();
+    $('#debugState').textContent = enabled ? '调试至 ' + date(debugUntil) : '调试已关闭';
+    debug.textContent = enabled ? '关闭调试' : '开启调试';
+    debug.disabled = current.incognito && !enabled;
+    debug.onclick = async () => {
+      if (!enabled && !confirm('调试期间将保存部分问题及实际注入的记忆，可能包含隐私。确认开启 24 小时？')) return;
+      try { await request('logs/debug','PUT',{ enabled: !enabled }); await refresh(); } catch (e) { fail(e); }
+    };
+    if (!append) list.replaceChildren();
+    for (const e of events) {
+      const time = new Date(e.at).toLocaleString('zh-CN',{ month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit' });
+      const session = byId.get(e.session);
+      const label = session ? sessionName(session) : e.session ? '历史会话' : '管理页 / API';
+      list.insertAdjacentHTML('beforeend', `<button data-event="${e.id}" class="event">
+        <span class="badge">${esc(e.kind)}</span><span class="eventStatus ${e.failed ? 'error' : ''}">${esc(e.status)}<small title="${esc(label)}">${esc(label)}</small></span>
+        <span>${duration(e.ms)}<small>${time}</small></span>${icon('arrow',16)}</button>`);
+    }
+    if (!list.childElementCount) list.innerHTML = '<p class="empty">当前筛选条件下还没有记录</p>';
+    cursor = events.at(-1)?.id;
+    older.hidden = events.length < 60;
+  }
+  for (const el of document.querySelectorAll('.logFilters select, #live')) el.onchange = () => refresh().catch(fail);
+  $('#refreshLogs').onclick = () => refresh().catch(fail);
+  older.onclick = () => refresh(true).catch(fail);
+  $('#clearLogs').onclick = async () => {
+    if (!confirm('清空当前工作区的所有日志和变更快照？清空后无法从日志撤销修改。')) return;
+    try { await request('logs','DELETE'); await refresh(); } catch (e) { fail(e); }
+  };
+  $('#exportLogs').onclick = async () => {
+    try {
+      const data = await request('logs/export?' + filters());
+      if (!list.isConnected) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+      a.download = 'memory-events.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    } catch (e) { fail(e); }
+  };
+  logTimer = setInterval(() => {
+    if (live.checked && !document.hidden && !modal.open) refresh().catch(fail);
+  }, 5000);
+  await refresh();
+}
+async function showEvent(id, trace) {
+  const seq = renderSequence;
+  const first = id && await request('logs/' + id);
+  if (seq !== renderSequence) return;
+  const { events } = await request('logs?trace=' + encodeURIComponent(first?.trace || trace));
+  if (!events.length) throw new Error('日志已清除或过期');
+  if (seq !== renderSequence) return;
+  const e = first || await request('logs/' + events[0].id);
+  if (seq !== renderSequence) return;
+  const d = e.detail || {};
+  const fields = { intent:'问题类型',scene:'场景',total:'记忆总数',candidates:'候选数',limit:'最多条数',budget:'字符上限',
+    chars:'生成字符',injectedChars:'实际注入字符',retrievalMs:'读取记忆',sortMs:'匹配与排序',buildMs:'构建上下文',
+    registerMs:'核对会话',ingestMs:'提交与回忆',waitMs:'插件额外等待',firstMs:'模型首字',streamMs:'模型整轮流',totalMs:'发言至流结束',
+    queuedMs:'排队等待',attempt:'第几次尝试',historyTurns:'参考历史轮数',messages:'本批用户发言',previous:'参考记忆数',
+    modelMs:'提取模型',created:'新增',updated:'更新',ignored:'忽略' };
+  const metrics = Object.entries(fields).filter(([k]) => d[k] != null && d[k] !== '').map(([k,label]) =>
+    `<div class="between"><small>${label}</small><b>${k.endsWith('Ms') ? duration(d[k]) : esc(d[k])}</b></div>`).join('');
+  const matches = rows => rows.map(m => `<div class="logMemory">${esc(m.content || '记忆已移除')}<small>${m.score ? m.score + '% · ' : ''}${esc(m.reason)}</small>
+    ${m.content ? `<button type="button" class="plain small" data-edit="${m.id}">查看记忆</button>` : ''}</div>`).join('');
+  const snapshot = (m,title) => m ? `<section class="hint"><b>${title} · ${esc(m.source)}</b><p>${esc(m.content)}</p><small>${esc([m.category,m.nature,scopeText(m),m.tags.join('、'),m.basis].filter(Boolean).join(' · '))}</small></section>` : '';
+  const s = e.conversation;
+  dialog('运行详情', `${s ? `<b class="session-id">${esc(s.label || s.title || '未命名会话')}</b>
+    <small class="session-id">${esc(s.client)} · ${esc(s.conversationId)}</small>` : ''}
+    <small class="session-id">${new Date(e.at).toLocaleString('zh-CN')} · 追踪编号 ${esc(e.trace)}</small>
+    <div class="row wrap">${events.reverse().map(row => `<button type="button" class="chip ${row.id === e.id ? 'active' : ''}" data-event="${row.id}">${row.kind} · ${esc(row.status)}</button>`).join('')}</div>
+    <div class="between"><h3>${esc(e.kind)} · ${esc(e.status)}</h3><b>${duration(e.ms)}</b></div>
+    ${e.debug?.question ? `<p>问题片段 · ${esc(e.debug.question)}</p>` : ''}
+    ${metrics ? `<div class="timings">${metrics}</div>` : ''}
+    ${e.kind === '注入' ? `<p class="small">${d.streamFailed ? '模型流异常。' : ''}${d.firstMs == null ? '暂无首字回报。' : ''}插件等待与提交时间可能重叠。</p>` : ''}
+    ${d.truncated ? '<small>已按字符上限裁剪或省略记忆</small>' : ''}
+    ${d.selected ? `<h3>选中 ${d.selected.length} 条 · 当前内容</h3>${matches(d.selected)}<details><summary>排除原因（最多 40 条）</summary>${matches(d.excluded)}</details>` : ''}
+    ${e.debug?.context ? `<h3>实际注入文本</h3><div class="context">${esc(e.debug.context)}</div>` : ''}
+    ${d.reasons && reasonsText(d.reasons) ? `<p>跳过原因 · ${esc(reasonsText(d.reasons))}</p>` : ''}
+    ${d.batch ? `<button type="button" data-trace="${d.batch}">查看合并后的提取</button>` : ''}
+    ${d.traces?.length > 1 ? `<small>合并了 ${d.traces.length} 条发言</small>` : ''}
+    ${snapshot(d.before,'修改前')}${snapshot(d.after,d.before ? '修改后' : '新增内容')}
+    ${d.after ? `<div class="between"><button type="button" data-edit="${d.after.id}">查看当前记忆</button>${d.before && !current.incognito ? `<button type="button" data-undo="${e.id}">撤销此修改</button>` : ''}</div>` : ''}
+    ${!e.detail && ['提取','注入','回忆','变更'].includes(e.kind) ? '<p class="small">无可用详情</p>' : ''}`,'eventDetail','');
+  modal.scrollTop = 0;
+}
 async function sessionPage() {
   const seq = renderSequence;
   const { sessions } = await request('sessions');
@@ -305,8 +453,8 @@ async function sessionPage() {
   $('#page').innerHTML = `<div class="stack form-area">
     <div class="between"><p class="small">${esc(current.name)} · ${sessions.length} 个会话</p><button data-page="sessions">刷新</button></div>
     ${sessions.length ? sessions.map(s => `<article class="card stack">
-      <div class="between"><h3 class="session-id">${esc(s.label || s.client + ' · ' + s.conversationId.slice(0, 10))}</h3><span class="badge">${modes[s.mode]}</span></div>
-      <div class="between wrap"><small>最近活动　${date(s.activeAt)}</small><button data-session="${s.id}">${icon('edit', 15)}管理</button></div></article>`).join('') :
+      <div class="between"><h3 class="session-id">${esc(sessionName(s))}</h3><span class="badge">${modes[s.mode]}</span></div>
+      <div class="between wrap"><small class="session-id">${esc(s.client)} · ${experiments[s.experiment]}${s.title || s.label ? ' · ' + date(s.activeAt) : ''}</small><button data-session="${s.id}">${icon('edit', 15)}管理</button></div></article>`).join('') :
       `<div class="empty"><div class="symbol">${icon('sessions', 32)}</div><h3>还没有会话</h3><p>连接 DSH Go 后，在这里管理每段对话的记忆模式。</p><button data-page="settings">前往记忆设置</button></div>`}
     </div>`;
 }
@@ -341,6 +489,8 @@ async function automationPage() {
       ${number('limit','最多回忆（条）',1,30)}${number('maxChars','上下文上限（字符）',1,12000)}
       ${number('minRelevance','最低相关度（%）',0,100)}${number('recentTurns','最近用户发言（轮）',0,2)}
     </div>${toggle('includeInferred','允许回忆推测')}</section>
+    <section class="panel stack"><h2>提取时参考的上下文</h2><p class="small">仅在内存中短暂保留同一会话的对话片段。设为 0 轮可关闭历史参考。助手发言只用于判断场景。</p><div class="two">
+      ${number('contextTurns','历史轮数',0,12)}${number('contextChars','总字符上限',100,8000)}${number('contextMinutes','保留时间（分钟）',1,120)}</div></section>
     <section class="panel stack"><h2>后台提取</h2><div class="two">
       ${number('mergeSeconds','合并等待（秒）',0,120)}${number('concurrency','同时处理（个）',1,4)}
       ${number('queueLimit','排队上限（个）',1,100)}${number('timeoutSeconds','单次超时（秒）',1,300)}
@@ -385,7 +535,11 @@ function edit(m = {}) {
     <label>记忆内容<textarea name="content" required maxlength="600" rows="4">${esc(m.content)}</textarea></label>
     <div class="two"><label>分类<select name="category">${options(categories, m.category || category)}</select></label><label>性质<select name="nature">${options(['事实', '推测'], m.nature)}</select></label></div>
     <label>标签<input name="tags" placeholder="用逗号分隔" value="${esc(m.tags?.join('，'))}"></label>
-    <label id="basis">推测依据<input name="basis" maxlength="180" value="${esc(m.basis)}"></label>
+    <div class="two"><label>适用范围<select name="scope"><option value="">未限定</option>${options(['全局偏好','场景偏好','项目偏好','条件偏好'],m.scope)}</select></label>
+    <label>场景或项目<input name="scene" maxlength="60" placeholder="例如，写作" value="${esc(m.scene)}"></label></div>
+    <small>涉及纠错方式等交互偏好时，请指定适用范围。未限定的交互偏好会在回忆时跳过。</small>
+    <label>触发条件<input name="condition" maxlength="100" placeholder="例如，明确要求校对" value="${esc(m.condition)}"></label>
+    <label id="basis">判断依据（推测必填）<input name="basis" maxlength="180" value="${esc(m.basis)}"></label>
     ${
       existing
         ? `<div class="between"><small>来源　${esc(m.source)}${m.locked ? ' · 手动锁定' : ''}<br>创建　${date(m.createdAt)}<br>更新　${date(m.updatedAt)}</small>
@@ -398,10 +552,16 @@ function edit(m = {}) {
   );
   const select = $('#editor select[name=nature]');
   select.onchange = () => {
-    $('#basis').hidden = select.value === '事实';
     $('#basis input').required = select.value === '推测';
   };
   select.onchange();
+  const fields = $('#editor').elements;
+  fields.scope.onchange = () => {
+    fields.scene.required = ['场景偏好','项目偏好'].includes(fields.scope.value);
+    fields.condition.required = fields.scope.value === '条件偏好';
+    fields.scene.disabled = fields.condition.disabled = fields.scope.value === '全局偏好';
+  };
+  fields.scope.onchange();
   if (current.incognito)
     modal.querySelectorAll('input,textarea,select').forEach((el) => (el.disabled = true));
 }
@@ -411,6 +571,9 @@ function showResult(data, isRecall) {
     ? `回忆 ${items.length} 条记忆`
     : `新增 ${data.created.length} 条 · 更新 ${data.updated.length} 条 · 忽略 ${data.ignored} 条`;
   $('#result').innerHTML = `<div class="stack"><h3>${esc(data.skipped || summary)}</h3>
+    ${data.detail ? `<p>${esc(data.detail.intent)} · ${esc(data.detail.scene || '无特定场景')} · ${duration(data.detail.ms)}</p>` : ''}
+    ${reasonsText(data.reasons) ? `<p>跳过原因 · ${esc(reasonsText(data.reasons))}</p>` : ''}
+    ${data.trace ? `<div><button data-trace="${data.trace}">查看运行详情</button></div>` : ''}
     ${data.context ? `<div class="panel stack"><div class="between"><h3>回忆上下文 · ${data.context.length} 字符</h3><button data-do="copy">${icon('copy')}复制</button></div><div class="context">${esc(data.context)}</div></div>` : ''}
     <div class="cards">${items.map((m) => card(m, isRecall)).join('')}</div></div>`;
 }
@@ -437,7 +600,6 @@ async function submit(form, button) {
         .split(/[,，、]/)
         .map((t) => t.trim())
         .filter(Boolean);
-      if (data.nature === '事实') data.basis = '';
       await request(data.id ? 'memories/' + data.id : 'memories', data.id ? 'PUT' : 'POST', data);
       modal.close();
       resetFilters();
@@ -528,14 +690,24 @@ document.addEventListener('submit', async (e) => {
   }
 });
 async function click(d) {
+  if (d.event || d.trace) return showEvent(d.event, d.trace);
+  if (d.undo && confirm('恢复修改前的内容并手动锁定这条记忆？')) {
+    await request('logs/' + d.undo + '/undo','POST',{});
+    modal.close();
+    await render();
+    notify('已撤销修改并锁定记忆');
+  }
   if (d.session) {
     const seq = renderSequence;
     const s = await request('sessions/' + d.session);
     if (seq !== renderSequence) return;
     dialog('管理会话', `<p class="small session-id">${esc(s.client)} · ${esc(s.conversationId)}</p>
-      <label>备注<input name="label" maxlength="60" value="${esc(s.label)}" placeholder="给会话起个名字"></label>
+      ${s.title ? `<p class="session-id">对话标题 · ${esc(s.title)}</p>` : ''}
+      <label>备注<input name="label" maxlength="60" value="${esc(s.label)}" placeholder="留空时显示对话标题"></label>
       <label>工作区<select name="space">${spaces.map(w => `<option value="${w.id}" ${w.id === s.space ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}</select></label>
       <label>会话模式<select name="mode">${modeOptions(s.mode)}</select></label>
+      <label>对照模式<select name="experiment">${Object.entries(experiments).map(([key,title]) => `<option value="${key}" ${s.experiment === key ? 'selected' : ''}>${title}</option>`).join('')}</select></label>
+      <p class="small">仅检索和精简注入仍遵循会话读写权限。精简模式最多 3 条、280 字符。关闭记忆后停止读写与日志。</p>
       <p class="small">切换模式或工作区会取消这段会话的待处理任务。已有记忆保留在原工作区。</p>
       <button type="button" class="plain danger" data-forget="${s.id}">移除会话设置</button>`, 'sessionEdit');
     $('#sessionEdit').dataset.id = s.id;

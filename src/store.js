@@ -2,7 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { check, hash, normalize, memory, now, derive, seal, open, str, safe, statementKey } from './common.js';
+import { check, hash, normalize, memory, now, derive, seal, open, str, safe, scopeKey, statementKey } from './common.js';
+
+import { createLogs } from './logs.js';
 
 export function createStore(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -55,6 +57,16 @@ export function createStore(dir) {
       space TEXT REFERENCES spaces(id), digest TEXT NOT NULL, PRIMARY KEY(space,digest)
     );
   `));
+  const logs = createLogs(db);
+  transaction(() => {
+    for (const [table, names] of [['memories', ['scope','scene','condition']], ['client_sessions', ['experiment','title','titleSeq']]]) {
+      const columns = db.prepare('PRAGMA table_info(' + table + ')').all();
+      for (const name of names) if (!columns.some(c => c.name === name)) {
+        db.exec("ALTER TABLE " + table + " ADD COLUMN " + name + " TEXT NOT NULL DEFAULT ''");
+      }
+    }
+  });
+  db.exec("UPDATE client_sessions SET experiment='normal' WHERE experiment=''");
   const preferences = (space) => JSON.parse(
     db.prepare('SELECT config FROM memory_settings WHERE space=?').get(space)?.config || '{}',
   );
@@ -63,18 +75,32 @@ export function createStore(dir) {
   }
   const sessionById = (id) => db.prepare('SELECT * FROM client_sessions WHERE id=?').get(id);
   function register(client, conversationId, space, mode, device) {
-    return db.prepare(`INSERT INTO client_sessions VALUES (?,?,?,?,?,?,?,?)
+    return db.prepare(`INSERT INTO client_sessions(id,client,conversationId,space,mode,label,activeAt,revision,experiment) VALUES (?,?,?,?,?,?,?,?,'normal')
       ON CONFLICT(client,conversationId) DO UPDATE SET activeAt=excluded.activeAt
       WHERE client_sessions.space=excluded.space OR ? RETURNING *`)
       .get(randomUUID(), client, conversationId, space, mode, '', now(), randomUUID(), Number(device));
   }
-  function changeSession({ id, space, mode, label }) {
-    return db.prepare('UPDATE client_sessions SET space=?,mode=?,label=?,revision=? WHERE id=? RETURNING *')
-      .get(space, mode, label, randomUUID(), id);
+  function changeSession({ id, space, mode, label, experiment }) {
+    return db.prepare('UPDATE client_sessions SET space=?,mode=?,label=?,experiment=?,revision=? WHERE id=? RETURNING *')
+      .get(space, mode, label, experiment, randomUUID(), id);
   }
   const clientSessions = (space) => db.prepare(
     'SELECT * FROM client_sessions WHERE space=? ORDER BY activeAt DESC',
   ).all(space);
+  // 标题是会话元数据。同步只更新已登记的会话，保留活动时间、手工备注和在途请求的版本。
+  function syncTitles(ids, updates) {
+    const eligible = db.prepare(`SELECT s.id, s.titleSeq FROM client_sessions s JOIN spaces w ON s.space=w.id
+      WHERE s.client='DSH-Go' AND s.conversationId=? AND s.mode!='private' AND s.experiment!='off' AND w.incognito=0`);
+    const save = db.prepare('UPDATE client_sessions SET title=?,titleSeq=? WHERE id=?');
+    if (!updates.length) return ids.filter(id => eligible.get(id));
+    return transaction(() => {
+      for (const { conversationId, title, seq } of updates) {
+        const row = eligible.get(conversationId);
+        if (row && (row.titleSeq === '' || seq > Number(row.titleSeq))) save.run(title, String(seq), row.id);
+      }
+      return ids.filter(id => eligible.get(id));
+    });
+  }
   const deleteSession = (id) => db.prepare('DELETE FROM client_sessions WHERE id=?').run(id);
   const processed = (space, digest) => !!db.prepare(
     'SELECT 1 FROM processed_messages WHERE space=? AND digest=?',
@@ -129,28 +155,35 @@ export function createStore(dir) {
   function touch(space) {
     db.prepare('UPDATE spaces SET version=version+1 WHERE id=?').run(space);
   }
-  function retire(space, content) {
+  function retire(space, item) {
+    const { content } = item;
+    const suffix = scopeKey(item);
+    if (suffix !== '||') {
+      mark(space, 'retired', hash(normalize(content) + '\n' + suffix));
+      return;
+    }
     mark(space, 'retired', hash(normalize(content)));
     const clause = statementKey(content);
     if (clause) mark(space, 'retired', clause);
   }
-  function put(space, input, previous, auto = false, restored = false) {
+  function put(space, input, previous, auto = false, restored = false, link, undo = false) {
     const item = memory(input);
-    const digest = hash(normalize(item.content));
+    const suffix = scopeKey(item);
+    const digest = hash(normalize(item.content) + (suffix === '||' ? '' : '\n' + suffix));
     const id = restored ? input.id : (previous?.id ?? randomUUID());
     check(
       !db.prepare('SELECT 1 FROM memories WHERE space=? AND fingerprint=? AND id<>?').get(space, digest, id),
       '已有相同记忆',
       409,
     );
-    if (previous && normalize(previous.content) !== normalize(item.content)) {
-      retire(space, previous.content);
+    if (previous && (normalize(previous.content) !== normalize(item.content) || scopeKey(previous) !== suffix)) {
+      retire(space, previous);
     }
-    const updatedAt = restored ? input.updatedAt : now();
+    const updatedAt = restored ? input.updatedAt : new Date(Math.max(Date.now(), Date.parse(previous?.updatedAt || '') + 1 || 0)).toISOString();
     const createdAt = restored ? input.createdAt : (previous?.createdAt ?? updatedAt);
     const source = restored ? input.source : auto ? '对话提取' : previous ? '手动修正' : '手动添加';
     const locked = restored ? input.locked : !auto;
-    db.prepare('INSERT OR REPLACE INTO memories VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run(
+    db.prepare('INSERT OR REPLACE INTO memories VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
       space,
       id,
       item.content,
@@ -162,13 +195,19 @@ export function createStore(dir) {
       Number(locked),
       createdAt,
       updatedAt,
-      digest,
+      digest, item.scope, item.scene, item.condition,
     );
     touch(space);
-    return { id, ...item, source, locked, createdAt, updatedAt };
+    const row = { id, ...item, source, locked, createdAt, updatedAt };
+    if (!restored) logs.add(space, link, '变更', undo ? '撤销' : previous ? '更新' : '新增', {
+      detail: { before: previous, after: row },
+    });
+    return row;
   }
   function remove(space, item) {
-    retire(space, item.content);
+    logs.forget(space, item.id);
+    logs.add(space, null, '变更', '删除');
+    retire(space, item);
     db.prepare('DELETE FROM memories WHERE space=? AND id=?').run(space, item.id);
     touch(space);
     return { deleted: true };
@@ -189,6 +228,8 @@ export function createStore(dir) {
       check(false, '备份文件无效或备份密码错误');
     }
     return transaction(() => {
+      logs.clear(space);
+      logs.debug(space, false);
       db.prepare('DELETE FROM memories WHERE space=?').run(space);
       db.prepare('DELETE FROM fingerprints WHERE space=?').run(space);
       db.prepare('DELETE FROM processed_messages WHERE space=?').run(space);
@@ -218,7 +259,7 @@ export function createStore(dir) {
   return {
     get,
     set,
-    preferences, savePreferences, register, sessionById, changeSession, clientSessions, deleteSession,
+    preferences, savePreferences, register, sessionById, changeSession, clientSessions, deleteSession, syncTitles,
     processed, finishMessages,
     transaction,
     spaces,
@@ -233,6 +274,7 @@ export function createStore(dir) {
     restore,
     readKey: () => (get('key') ? open(get('key'), key) : ''),
     saveKey: (value) => set('key', value ? seal(value, key) : ''),
-    close: () => db.close(),
+    logs,
+    close: () => { logs.close(); db.close(); },
   };
 }

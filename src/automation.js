@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { check, hash, normalize, now, safe, sensitive, str } from './common.js';
+import { traceFor } from './logs.js';
 import { extract, recall } from './intelligence.js';
 
 const defaults = {
   autoRemember: true, autoRecall: true, includeInferred: true, defaultMode: 'normal',
   mergeSeconds: 15, concurrency: 1, queueLimit: 30, timeoutSeconds: 90, retries: 2,
-  limit: 5, maxChars: 1000, minRelevance: 35, recentTurns: 2,
+  contextTurns: 5, contextChars: 3000, contextMinutes: 30, limit: 12, maxChars: 1200, minRelevance: 35, recentTurns: 2,
 };
 const ranges = {
   mergeSeconds: [0, 120], concurrency: [1, 4], queueLimit: [1, 100], timeoutSeconds: [1, 300],
+  contextTurns: [0, 12], contextChars: [100, 8000], contextMinutes: [1, 120],
   retries: [0, 5], limit: [1, 30], maxChars: [1, 12000], minRelevance: [0, 100], recentTurns: [0, 2],
 };
 function mode(value) {
@@ -28,10 +30,11 @@ export function automation(store) {
   function policy(session) {
     const space = workspace(session.space);
     const config = settings(space.id);
-    const allowed = !space.incognito && session.mode !== 'private';
+    const allowed = !space.incognito && session.mode !== 'private' && session.experiment !== 'off';
     if (!epochs.has(space.id)) epochs.set(space.id, randomUUID());
     return {
-      id: session.id, space: space.id, revision: session.revision + epochs.get(space.id),
+      contextTurns: config.contextTurns, contextChars: config.contextChars,
+      id: session.id, space: space.id, experiment: session.experiment || 'normal', revision: session.revision + epochs.get(space.id),
       read: allowed && config.autoRecall && session.mode !== 'write',
       write: allowed && config.autoRemember && !space.paused && session.mode !== 'read',
     };
@@ -44,6 +47,17 @@ export function automation(store) {
     const session = store.register(client, conversation, space, initial, device);
     check(session, '会话已分配到其他工作区', 409);
     return policy(session);
+  }
+  function titles(body) {
+    const { ids = [], updates = [] } = body;
+    check(Array.isArray(ids) && Array.isArray(updates) && ids.length + updates.length <= 64, '标题批次无效');
+    const rows = updates.map(item => {
+      check(typeof item?.title === 'string' && Number.isSafeInteger(item.seq) && item.seq >= 0, '标题格式无效');
+      const text = item.title.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+      const title = sensitive(text) ? '' : Array.from(text).slice(0, 160).join('');
+      return { conversationId: identifier(item.conversationId), title, seq: item.seq };
+    });
+    return { ids: store.syncTitles(ids.map(identifier), rows) };
   }
   function cancel(space, id, client) {
     const matches = job => job.space === space && (!id || id === job.id) && (!client || job.client === client);
@@ -68,7 +82,10 @@ export function automation(store) {
     store.savePreferences(space, config);
     if (!config.autoRemember && previous.autoRemember) cancel(space);
     if (previous.autoRecall !== config.autoRecall || previous.recentTurns !== config.recentTurns ||
-        previous.autoRemember !== config.autoRemember) {
+        previous.autoRemember !== config.autoRemember || previous.contextTurns !== config.contextTurns ||
+        previous.contextMinutes !== config.contextMinutes || previous.contextChars !== config.contextChars) {
+      if (previous.contextTurns !== config.contextTurns || previous.contextMinutes !== config.contextMinutes ||
+          previous.contextChars !== config.contextChars) cancel(space);
       for (const [key, entry] of history) if (entry.space === space) history.delete(key);
       epochs.set(space, randomUUID());
     }
@@ -79,8 +96,10 @@ export function automation(store) {
     const space = body.space ?? session.space;
     check(workspace(space), '工作区不存在', 404);
     const label = safe(str(body.label ?? session.label, 60, '备注', false));
-    const updated = store.changeSession({ ...session, space, label, mode: mode(body.mode ?? session.mode) });
-    if (space !== session.space || updated.mode !== session.mode) cancel(session.space, session.id);
+    const experiment = body.experiment ?? (session.experiment || 'normal');
+    check(['normal','search','slim','off'].includes(experiment), '对照模式无效');
+    const updated = store.changeSession({ ...session, space, experiment, label, mode: mode(body.mode ?? session.mode) });
+    if (space !== session.space || updated.mode !== session.mode || experiment !== (session.experiment || 'normal')) cancel(session.space, session.id);
     return updated;
   }
   function status(space) {
@@ -93,7 +112,19 @@ export function automation(store) {
     const signal = AbortSignal.any([stop, AbortSignal.timeout(config.timeoutSeconds * 1000)]);
     try {
       const messages = job.entries.map(e => ({ role: 'user', content: e.text }));
-      const result = await extract(store, workspace(job.space), { messages }, signal);
+      const traces = job.entries.map(e => e.link.trace);
+      const past = job.history.filter(t => t.until > Date.now());
+      if (traces.length > 1) {
+        store.logs.group(job.space, traces);
+        const turns = history.get(job.id)?.turns || [];
+        for (const turn of turns) {
+          if (turn.until > Date.now() && traces.slice(0,-1).includes(turn.trace)) past.push(turn);
+        }
+      }
+      const result = await extract(store, workspace(job.space), { messages }, signal, {
+        link: job.entries.at(-1).link, traces, messages: messages.length,
+        history: past, attempt: job.attempt + 1, queuedMs: Date.now() - job.start,
+      });
       if (stop.aborted) return;
       store.transaction(() => store.finishMessages(job.space, job.entries.map(e => e.digest)));
       const summary = result.skipped || ('新增 ' + result.created.length + ' 条，更新 ' + result.updated.length + ' 条');
@@ -132,7 +163,7 @@ export function automation(store) {
     }
     if (Number.isFinite(next)) alarm = setTimeout(pump, Math.max(0, next - Date.now())).unref();
   }
-  function enqueue(session, messageId, text, config) {
+  function enqueue(session, messageId, text, config, recent, link) {
     const { space, id } = session;
     const digest = hash(JSON.stringify([session.client, session.conversationId, messageId, normalize(text)]));
     const jobs = [...active, ...pending].filter(j => j.id === id && !j.controller.signal.aborted);
@@ -147,10 +178,10 @@ export function automation(store) {
         last.set(space, { at: now(), summary: '队列已满，跳过新消息' });
         return '队列已满';
       }
-      job = { space, id, client: session.client, entries: [], controller: new AbortController(), attempt: 0 };
+      job = { space, id, client: session.client, entries: [], history: recent.slice(), start: Date.now(), controller: new AbortController(), attempt: 0 };
       pending.push(job);
     }
-    job.entries.push({ messageId, text, digest });
+    job.entries.push({ messageId, text, digest, link });
     job.due = Date.now() + config.mergeSeconds * 1000;
     pump();
     return '已排队';
@@ -160,6 +191,7 @@ export function automation(store) {
     check(session && (!client || session.client === client), '会话不存在', 404);
     const access = policy(session);
     const empty = { context: '', items: [] };
+    if (body.incognito) history.delete(session.id);
     if (body.incognito || (!access.read && !access.write)) return { ...empty, skipped: '会话已停用' };
     check(body.revision === access.revision, '会话模式已变化', 409);
     if (body.role !== undefined && body.role !== 'user') return { ...empty, skipped: '非用户发言' };
@@ -168,18 +200,49 @@ export function automation(store) {
     if (text.split(/\r?\n/).some(sensitive)) return { ...empty, skipped: '敏感信息' };
     const config = settings(session.space);
     const messageId = readOnly ? null : identifier(body.messageId);
-    const entry = history.get(session.id);
-    const recent = entry?.expires > Date.now() ? entry.turns.filter(t => t.id !== messageId) : [];
-    let result = empty;
+    const link = traceFor(session.id);
+    const recent = (history.get(session.id)?.turns || []).filter(t => t.until > Date.now() && t.id !== messageId);
+    let result = { ...empty, trace: link.trace };
     if (access.read) {
-      result = recall(store, workspace(session.space), { query: text.slice(0, 1000) }, config, recent.map(t => t.text));
-      if (config.recentTurns && !readOnly) {
-        const turns = [...recent, { id: messageId, text: text.slice(0, 500) }].slice(-config.recentTurns);
-        history.set(session.id, { id: session.id, client: session.client, space: session.space, turns, expires: Date.now() + 600000 });
-      }
+      result = recall(store, workspace(session.space), { query: text.slice(0, 1000) },
+        { ...config, device: !!client, experiment: access.experiment }, recent.map(t => t.user.slice(0, 500)), link);
     }
-    if (access.write && !readOnly) result.task = enqueue(session, messageId, text, config);
+    if (readOnly) return result;
+    if (client && access.read) {
+      const status = access.experiment === 'search' ? '仅检索' : '未回报';
+      store.logs.add(session.space, link, '注入', status, {
+        detail: { chars: result.context.length, ids: result.items.map(m => m.id) },
+        diagnostic: result.context ? { context: result.context } : undefined,
+      });
+    }
+    if (access.write) {
+      result.task = enqueue(session, messageId, text, config, recent, link);
+      store.logs.add(session.space, link, '排队', result.task, { failed: result.task === '队列已满' });
+    }
+    const count = Math.max(access.write ? config.contextTurns : 0, access.read ? config.recentTurns : 0);
+    if (count && result.task !== '重复消息') {
+      const expires = Date.now() + config.contextMinutes * 60000;
+      const turn = { id: messageId, trace: link.trace, user: text.slice(0, config.contextChars), until: expires };
+      const turns = [...recent, turn].slice(-count);
+      history.set(session.id, { id: session.id, client: session.client, space: session.space, turns, expires });
+    }
     return result;
+  }
+  function feedback(body, assistant) {
+    const session = store.sessionById(identifier(body.sessionId));
+    check(session?.client === 'DSH-Go', '会话不存在', 404);
+    const access = policy(session);
+    check((access.read || access.write) && access.revision === body.revision, '会话模式已变化', 409);
+    const trace = identifier(body.trace);
+    if (!assistant && !access.read) return { ok: true };
+    if (!assistant) return store.logs.report(session.space, { session: session.id, trace }, body);
+    const config = settings(session.space);
+    const turn = history.get(session.id)?.turns.find(t => t.trace === trace);
+    if (access.write && config.contextTurns && turn?.until > Date.now()) {
+      const text = str(body.text, 8000, '助手消息');
+      if (!text.split(/\r?\n/).some(sensitive)) turn.assistant = text.slice(0, config.contextChars);
+    }
+    return { ok: true };
   }
   const sweep = setInterval(() => {
     for (const [key, entry] of history) if (entry.expires <= Date.now()) history.delete(key);
@@ -192,5 +255,5 @@ export function automation(store) {
     history.clear();
     pending.length = 0;
   }
-  return { settings, save, register, edit, submit, status, cancel, close };
+  return { settings, save, register, titles, edit, submit, feedback, status, cancel, close };
 }
